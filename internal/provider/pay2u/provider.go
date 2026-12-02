@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"paygate/internal/common/constants"
 	"paygate/internal/provider"
-	"paygate/internal/utils"
 )
 
 type Provider struct {
@@ -25,28 +23,6 @@ func (p *Provider) Name() string {
 	return "pay2u"
 }
 
-func (p *Provider) resolveProviderMethod(paygateMethod string) string {
-	method := utils.NormalizePaymentMethod(paygateMethod)
-	switch method {
-	case constants.PaymentMethodQRIS:
-		return constants.Pay2UMethodQRIS
-	case constants.PaymentMethodCC:
-		return constants.Pay2UMethodCC
-	case constants.PaymentMethodVA,
-		constants.PaymentMethodVABRI,
-		constants.PaymentMethodVABNI,
-		constants.PaymentMethodVAMandiri,
-		constants.PaymentMethodVAPermata,
-		constants.PaymentMethodVACIMB,
-		constants.PaymentMethodVABSI,
-		constants.PaymentMethodVABTN,
-		constants.PaymentMethodVADanamon:
-		return constants.Pay2UMethodVA
-	default:
-		return method
-	}
-}
-
 func (p *Provider) resolveListenerURL(reqCallbackURL string) string {
 	if p.client != nil && p.client.config.CallbackBaseURL != "" {
 		return fmt.Sprintf("%s/api/v1/payments/callback/pay2u", strings.TrimRight(p.client.config.CallbackBaseURL, "/"))
@@ -55,12 +31,17 @@ func (p *Provider) resolveListenerURL(reqCallbackURL string) string {
 }
 
 func (p *Provider) CreateBill(ctx context.Context, req *provider.BillRequest) (*provider.BillResult, error) {
-	providerMethod := p.resolveProviderMethod(req.PaymentMethodCode)
-	billingURL := p.getBillingURL(providerMethod)
+	if req.ProviderMethodCode == "" {
+		return nil, fmt.Errorf("provider method code is required")
+	}
+	billingURL := p.getBillingURL(req.PaymentMethodType)
+	if billingURL == "" {
+		return nil, fmt.Errorf("unsupported payment method type %q", req.PaymentMethodType)
+	}
 
 	submitReq := &SubmitBillRequest{
 		MerchantReff:        req.MerchantReff,
-		PaymentMethodCode:   providerMethod,
+		PaymentMethodCode:   req.ProviderMethodCode,
 		URLListenerMerchant: p.resolveListenerURL(req.CallbackURL),
 		URLRedirectMerchant: req.RedirectURL,
 		BillTitle:           req.BillTitle,
@@ -84,7 +65,7 @@ func (p *Provider) CreateBill(ctx context.Context, req *provider.BillRequest) (*
 	return &provider.BillResult{
 		Token:             res.Token,
 		MerchantReff:      res.MerchantReff,
-		PaymentMethodCode: req.PaymentMethodCode,
+		PaymentMethodCode: req.ProviderMethodCode,
 		PaymentCode:       res.PaymentCode,
 		AmountTotal:       int64(res.AmountTotal),
 		ExpiredMinutes:    res.ExpiredMinutes,
@@ -93,8 +74,10 @@ func (p *Provider) CreateBill(ctx context.Context, req *provider.BillRequest) (*
 }
 
 func (p *Provider) GetBill(ctx context.Context, token, methodCode string) (*provider.BillResult, error) {
-	providerMethod := p.resolveProviderMethod(methodCode)
-	res, err := p.client.GetBill(ctx, token, providerMethod)
+	if methodCode == "" {
+		return nil, fmt.Errorf("provider method code is required")
+	}
+	res, err := p.client.GetBill(ctx, token, methodCode)
 	if err != nil {
 		return nil, err
 	}
@@ -159,14 +142,16 @@ func (p *Provider) ParseCallback(payload []byte) (*provider.CallbackResult, erro
 }
 
 func (p *Provider) getBillingURL(paymentMethodCode string) string {
-	code := strings.ToUpper(paymentMethodCode)
-	if strings.HasPrefix(code, "QRIS") {
+	switch strings.ToUpper(strings.TrimSpace(paymentMethodCode)) {
+	case "QRIS":
 		return p.client.config.BaseURL + p.client.config.BillingQRISURL
-	}
-	if strings.HasPrefix(code, "CC") {
+	case "CC":
 		return p.client.config.BaseURL + p.client.config.BillingCCURL
+	case "VA":
+		return p.client.config.BaseURL + p.client.config.BillingVAURL
+	default:
+		return ""
 	}
-	return p.client.config.BaseURL + p.client.config.BillingVAURL
 }
 
 var _ provider.PaymentProvider = (*Provider)(nil)

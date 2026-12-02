@@ -20,6 +20,30 @@ func NewPaymentController(paymentUC usecase.PaymentService) *PaymentController {
 	}
 }
 
+func (c *PaymentController) ListPaymentMethods(ctx *fiber.Ctx) error {
+	methods, err := c.paymentUC.ListPaymentMethods(ctx.UserContext())
+	if err != nil {
+		return err
+	}
+	return response.OK(ctx, methods)
+}
+
+func (c *PaymentController) QuotePayment(ctx *fiber.Ctx) error {
+	var req payload.PaymentQuoteRequest
+	if err := ctx.BodyParser(&req); err != nil {
+		return exception.BadRequest("invalid request body").Wrap(err)
+	}
+	if err := req.Validate(); err != nil {
+		return err
+	}
+
+	quote, err := c.paymentUC.QuotePayment(ctx.UserContext(), &req)
+	if err != nil {
+		return err
+	}
+	return response.OK(ctx, quote)
+}
+
 func (c *PaymentController) CreatePayment(ctx *fiber.Ctx) error {
 	var req payload.CreatePaymentRequest
 	if err := ctx.BodyParser(&req); err != nil {

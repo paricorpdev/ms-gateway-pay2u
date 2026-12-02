@@ -36,6 +36,8 @@ const (
 	CurrencyIDR = "IDR"
 )
 
+const PaymentMethodTransferTF = "TRANSFER_TF"
+
 const (
 	DisbursementStatusWaitingSettlement = "WAITING_SETTLEMENT"
 	DisbursementStatusProcessing        = "PROCESSING"
@@ -58,33 +60,4 @@ const (
 	WebhookStatusPending = "PENDING"
 	WebhookStatusSuccess = "SUCCESS"
 	WebhookStatusFailed  = "FAILED"
-)
-
-const (
-	AdminFeeVA    = int64(3500)
-	AdminRateQRIS = 0.007
-)
-
-// Payment Methods (PayGate Standard)
-const (
-	PaymentMethodQRIS      = "QRIS"
-	PaymentMethodCC        = "CC"
-	PaymentMethodVA        = "VA"
-	PaymentMethodVABNI     = "VA_BNI"
-	PaymentMethodVABRI     = "VA_BRI"
-	PaymentMethodVABSI     = "VA_BSI"
-	PaymentMethodVABTN     = "VA_BTN"
-	PaymentMethodVACIMB    = "VA_CIMB"
-	PaymentMethodVADanamon = "VA_DANAMON"
-	PaymentMethodVAMandiri = "VA_MANDIRI"
-	PaymentMethodVAPermata = "VA_PERMATA"
-)
-
-// Pay2U Payment Methods
-const (
-	Pay2UMethodQRIS = "QRIS-MITRA"
-	Pay2UMethodCC   = "CC-MITRA"
-	Pay2UMethodVA   = "VA-MITRA"
-	// Pay2UMethodVABRI = "BRIVA-MITRA"
-	// Pay2UMethodVABNI = "BNIVA-MITRA"
 )

@@ -23,14 +23,15 @@ import (
 )
 
 type PaymentUseCase struct {
-	db           *gorm.DB
-	validate     *validator.Validate
-	txRepo       repository.TransactionRepository
-	merchantRepo repository.MerchantRepository
-	dispatchRepo repository.WebhookDispatchRepository
-	dispatcher   webhook.Dispatcher
-	providers    map[string]provider.PaymentProvider
-	cache        repository.CacheRepository
+	db             *gorm.DB
+	validate       *validator.Validate
+	txRepo         repository.TransactionRepository
+	merchantRepo   repository.MerchantRepository
+	dispatchRepo   repository.WebhookDispatchRepository
+	dispatcher     webhook.Dispatcher
+	providers      map[string]provider.PaymentProvider
+	cache          repository.CacheRepository
+	paymentMethods repository.PaymentMethodRepository
 }
 
 func NewPaymentUseCase(
@@ -42,17 +43,76 @@ func NewPaymentUseCase(
 	dispatcher webhook.Dispatcher,
 	providers map[string]provider.PaymentProvider,
 	cache repository.CacheRepository,
+	paymentMethods repository.PaymentMethodRepository,
 ) *PaymentUseCase {
 	return &PaymentUseCase{
-		db:           db,
-		validate:     validate,
-		txRepo:       txRepo,
-		merchantRepo: merchantRepo,
-		dispatchRepo: dispatchRepo,
-		dispatcher:   dispatcher,
-		providers:    providers,
-		cache:        cache,
+		db:             db,
+		validate:       validate,
+		txRepo:         txRepo,
+		merchantRepo:   merchantRepo,
+		dispatchRepo:   dispatchRepo,
+		dispatcher:     dispatcher,
+		providers:      providers,
+		cache:          cache,
+		paymentMethods: paymentMethods,
 	}
+}
+
+func (u *PaymentUseCase) ListPaymentMethods(ctx context.Context) ([]payload.PaymentMethodOption, error) {
+	methods, err := u.paymentMethods.FindActivePaymentMethods(ctx, u.db)
+	if err != nil {
+		return nil, exception.Internal(fmt.Errorf("list payment methods: %w", err))
+	}
+
+	options := make([]payload.PaymentMethodOption, 0, len(methods))
+	for _, method := range methods {
+		options = append(options, payload.PaymentMethodOption{
+			Code: method.Code,
+			Fee: payload.PaymentMethodFee{
+				Type:  method.FeeType,
+				Value: method.FeeValue,
+			},
+			MinAmount: method.MinAmount,
+			MaxAmount: method.MaxAmount,
+		})
+	}
+	return options, nil
+}
+
+func (u *PaymentUseCase) QuotePayment(ctx context.Context, req *payload.PaymentQuoteRequest) (*payload.PaymentQuoteResponse, error) {
+	method, err := u.activePaymentMethod(ctx, req.PaymentMethod)
+	if err != nil {
+		return nil, err
+	}
+
+	adminFee, amountTotal, err := calculatePaymentAmounts(method, req.Amount, req.AmountDiscount)
+	if err != nil {
+		return nil, err
+	}
+
+	return &payload.PaymentQuoteResponse{
+		PaymentMethod:  method.Code,
+		Amount:         req.Amount,
+		AmountAdmin:    adminFee,
+		AmountDiscount: req.AmountDiscount,
+		AmountTotal:    amountTotal,
+		Currency:       constants.CurrencyIDR,
+	}, nil
+}
+
+func (u *PaymentUseCase) activePaymentMethod(ctx context.Context, code string) (*entity.PaymentMethodMaster, error) {
+	code = utils.NormalizePaymentMethod(code)
+	method, err := u.paymentMethods.FindByCode(ctx, u.db, code)
+	if err != nil {
+		return nil, exception.Internal(fmt.Errorf("load payment method master: %w", err))
+	}
+	if method == nil || method.MethodType == "TRANSFER" {
+		return nil, paymentMethodValidationError("payment method tidak terdaftar", "registered")
+	}
+	if !method.IsActive {
+		return nil, paymentMethodValidationError("payment method tidak aktif", "active")
+	}
+	return method, nil
 }
 
 func (u *PaymentUseCase) CreatePayment(ctx context.Context, req *payload.CreatePaymentRequest) (*payload.PaymentResponse, error) {
@@ -61,20 +121,14 @@ func (u *PaymentUseCase) CreatePayment(ctx context.Context, req *payload.CreateP
 		return nil, exception.Unauthorized("merchant authentication required")
 	}
 
-	p, ok := u.providers["pay2u"]
-	if !ok {
-		return nil, exception.Internal(fmt.Errorf("default provider pay2u not configured"))
-	}
-
 	req.PaymentMethod = utils.NormalizePaymentMethod(req.PaymentMethod)
-	if !utils.IsValidPaymentMethod(req.PaymentMethod) {
-		return nil, exception.Validation("payment_method is invalid or unsupported").WithDetails([]exception.FieldError{
-			{
-				Field:   "payment_method",
-				Rule:    "supported_method",
-				Message: fmt.Sprintf("payment_method %q is invalid or unsupported", req.PaymentMethod),
-			},
-		})
+	method, err := u.activePaymentMethod(ctx, req.PaymentMethod)
+	if err != nil {
+		return nil, err
+	}
+	p, ok := u.providers[method.Provider]
+	if !ok {
+		return nil, exception.Internal(fmt.Errorf("provider %q is not configured for payment method %q", method.Provider, method.Code))
 	}
 
 	// Check existing transaction by request_id (replay protection)
@@ -134,14 +188,12 @@ func (u *PaymentUseCase) CreatePayment(ctx context.Context, req *payload.CreateP
 	if existingReff != nil {
 		return nil, exception.Conflict(fmt.Sprintf("transaction with merchant_reff %q already exists", merchantReff))
 	}
-
-	// Calculate admin fee and amount_total from internal rules
-	adminFee := utils.CalculateAdminFee(req.PaymentMethod, req.Amount)
-	req.AmountAdmin = adminFee
-	req.AmountTotal = req.Amount + adminFee - req.AmountDiscount
-	if req.AmountTotal < 0 {
-		req.AmountTotal = 0
+	adminFee, amountTotal, err := calculatePaymentAmounts(method, req.Amount, req.AmountDiscount)
+	if err != nil {
+		return nil, err
 	}
+	req.AmountAdmin = adminFee
+	req.AmountTotal = amountTotal
 
 	currency := constants.CurrencyIDR
 
@@ -152,20 +204,21 @@ func (u *PaymentUseCase) CreatePayment(ctx context.Context, req *payload.CreateP
 	}
 
 	billReq := &provider.BillRequest{
-		MerchantReff:      merchantReff,
-		PaymentMethodCode: req.PaymentMethod,
-		RedirectURL:       req.RedirectURL,
-		BillTitle:         req.BillTitle,
-		BillDescription:   req.BillDescription,
-		CustomerName:      req.CustomerName,
-		CustomerPhone:     req.CustomerPhone,
-		CustomerEmail:     req.CustomerEmail,
-		Currency:          currency,
-		Amount:            req.Amount,
-		AmountAdmin:       req.AmountAdmin,
-		AmountDiscount:    req.AmountDiscount,
-		AmountTotal:       req.AmountTotal,
-		ExpiredMinutes:    req.ExpiredMinutes,
+		MerchantReff:       merchantReff,
+		PaymentMethodType:  method.MethodType,
+		ProviderMethodCode: method.ProviderMethodCode,
+		RedirectURL:        req.RedirectURL,
+		BillTitle:          req.BillTitle,
+		BillDescription:    req.BillDescription,
+		CustomerName:       req.CustomerName,
+		CustomerPhone:      req.CustomerPhone,
+		CustomerEmail:      req.CustomerEmail,
+		Currency:           currency,
+		Amount:             req.Amount,
+		AmountAdmin:        req.AmountAdmin,
+		AmountDiscount:     req.AmountDiscount,
+		AmountTotal:        req.AmountTotal,
+		ExpiredMinutes:     req.ExpiredMinutes,
 	}
 
 	billResult, err := p.CreateBill(ctx, billReq)
@@ -261,7 +314,14 @@ func (u *PaymentUseCase) RefreshPayment(ctx context.Context, identifier string) 
 		return nil, exception.Internal(fmt.Errorf("provider %s not found", tx.Provider))
 	}
 
-	res, err := p.GetBill(ctx, tx.ProviderToken, tx.PaymentMethod)
+	method, err := u.paymentMethods.FindByCode(ctx, u.db, tx.PaymentMethod)
+	if err != nil {
+		return nil, exception.Internal(fmt.Errorf("load payment method master for refresh: %w", err))
+	}
+	if method == nil || method.Provider != tx.Provider || method.MethodType == "TRANSFER" {
+		return nil, exception.Internal(fmt.Errorf("payment method mapping is missing for transaction %s", tx.ID))
+	}
+	res, err := p.GetBill(ctx, tx.ProviderToken, method.ProviderMethodCode)
 	if err != nil {
 		return nil, exception.Internal(fmt.Errorf("provider get bill: %w", err))
 	}
@@ -506,4 +566,12 @@ func mapProviderStatus(status int) string {
 	default:
 		return constants.TransactionStatusPending
 	}
+}
+
+func paymentMethodValidationError(message, rule string) *exception.AppError {
+	return exception.Validation(message).WithDetails([]exception.FieldError{{
+		Field:   "payment_method",
+		Rule:    rule,
+		Message: message,
+	}})
 }

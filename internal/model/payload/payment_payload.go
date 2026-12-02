@@ -29,6 +29,34 @@ type CreatePaymentRequest struct {
 	RedirectURL     string `json:"redirect_url" validate:"omitempty,url"`
 }
 
+type PaymentQuoteRequest struct {
+	PaymentMethod  string `json:"payment_method" validate:"required,max=50"`
+	Amount         int64  `json:"amount" validate:"required,gte=1"`
+	AmountDiscount int64  `json:"amount_discount,omitempty" validate:"omitempty,gte=0"`
+}
+
+func (r *PaymentQuoteRequest) Validate(v ...*validator.Validate) error {
+	val := payloadValidator
+	if len(v) > 0 && v[0] != nil {
+		val = v[0]
+	}
+
+	r.PaymentMethod = utils.NormalizePaymentMethod(r.PaymentMethod)
+	if err := val.Struct(r); err != nil {
+		return exception.FromValidation(err)
+	}
+	return nil
+}
+
+type PaymentQuoteResponse struct {
+	PaymentMethod  string `json:"payment_method"`
+	Amount         int64  `json:"amount"`
+	AmountAdmin    int64  `json:"amount_admin"`
+	AmountDiscount int64  `json:"amount_discount"`
+	AmountTotal    int64  `json:"amount_total"`
+	Currency       string `json:"currency"`
+}
+
 // Validate validates the request fields using struct tags.
 func (r *CreatePaymentRequest) Validate(v ...*validator.Validate) error {
 	val := payloadValidator
@@ -63,6 +91,18 @@ type PaymentResponse struct {
 	ExpiredAt      *time.Time `json:"expired_at,omitempty"`
 	PaidAt         *time.Time `json:"paid_at,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
+}
+
+type PaymentMethodFee struct {
+	Type  string  `json:"type"`
+	Value float64 `json:"value"`
+}
+
+type PaymentMethodOption struct {
+	Code      string           `json:"code"`
+	Fee       PaymentMethodFee `json:"fee"`
+	MinAmount int64            `json:"min_amount"`
+	MaxAmount *int64           `json:"max_amount"`
 }
 
 // CallbackPayload is what Pay2U POSTs to our webhook endpoint.

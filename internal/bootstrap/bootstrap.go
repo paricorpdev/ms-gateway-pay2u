@@ -91,6 +91,7 @@ func NewContainer(deps *Dependencies) *Container {
 
 	txRepo := repository.NewTransactionRepository()
 	disbursementRepo := repository.NewDisbursementRepository()
+	paymentMethodRepo := repository.NewPaymentMethodRepository()
 	merchantRepo := repository.NewMerchantRepository()
 	merchantUC := usecase.NewMerchantUseCase(deps.DB, merchantRepo, cache)
 
@@ -115,6 +116,7 @@ func NewContainer(deps *Dependencies) *Container {
 		dispatcher,
 		providers,
 		cache,
+		paymentMethodRepo,
 	)
 	disbursementUC := usecase.NewDisbursementUseCase(
 		deps.DB,
@@ -124,6 +126,7 @@ func NewContainer(deps *Dependencies) *Container {
 		pay2uProvider,
 		dispatchRepo,
 		dispatcher,
+		paymentMethodRepo,
 		deps.Config.App.Timezone,
 	)
 

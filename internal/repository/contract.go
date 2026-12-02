@@ -49,6 +49,11 @@ type MerchantRepository interface {
 	Update(ctx context.Context, db *gorm.DB, id uuid.UUID, updates map[string]any) error
 }
 
+type PaymentMethodRepository interface {
+	FindByCode(ctx context.Context, db *gorm.DB, code string) (*entity.PaymentMethodMaster, error)
+	FindActivePaymentMethods(ctx context.Context, db *gorm.DB) ([]entity.PaymentMethodMaster, error)
+}
+
 type DisbursementRepository interface {
 	Create(ctx context.Context, db *gorm.DB, disbursement *entity.Disbursement) error
 	FindByMerchantAndTransactionID(ctx context.Context, db *gorm.DB, merchantID, transactionID uuid.UUID) (*entity.Disbursement, error)
@@ -77,6 +82,7 @@ var (
 	_ CacheRepository           = (*redisRepository)(nil)
 	_ AuditLogRepository        = (*auditLogRepository)(nil)
 	_ MerchantRepository        = (*merchantRepository)(nil)
+	_ PaymentMethodRepository   = (*paymentMethodRepository)(nil)
 	_ DisbursementRepository    = (*disbursementRepository)(nil)
 	_ WebhookDispatchRepository = (*webhookDispatchRepository)(nil)
 )

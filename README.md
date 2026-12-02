@@ -233,9 +233,11 @@ Client Application / Webhook Caller
                    ▼ (Background)
 ┌────────────────────────────────────────┐
 │ Audit Worker (Buffered Channel)        │
-│ Asynchronously inserts into Postgres:  │
+│ Inserts into Postgres:                 │
 │ • inbound_requests                     │
 │ • outbound_requests                    │
+│ Callback inbound_requests are saved    │
+│ synchronously before responding        │
 └────────────────────────────────────────┘
 ```
 
@@ -256,43 +258,118 @@ The Dashboard backend stores the MS base URL under `ms_gateway.base_url` in its 
 
 Apply Dashboard migrations first, then apply MS migrations so the shared `users` table exists before migration `000010_add_admin_id_to_merchants` creates its foreign key. The `admin_id` column is nullable for historical merchants whose owner cannot be determined; all merchants created through Dashboard receive an Admin owner.
 
+## Payment method and fee masters
+
+Payment and transfer configuration lives in one table: `payment_method_masters`. Fee type, fee value, maximum amount, active status, and provider method code are stored per row, so each VA bank can have different fees and limits. Changes apply without changing the application config. Transactions store `payment_method` and `provider`; payment refresh looks up the current provider method code from those values.
+
+The payment-method seeds start with minimum amount `1`, VA fixed fee `3500` and maximum `200000000`, QRIS rate `0.007` (0.70%) and maximum `50000000`, and CC fixed fee `0` with no maximum. Each VA row has its own values even though they start the same. The `TRANSFER_TF` row stores the transfer fee, seeded as fixed `2500`, and defaults the provider channel to `TF-MITRA`. Set a row's `is_active` to `false` to disable that method; payment requests return `payment method tidak aktif`, while transfer inquiries for `TRANSFER_TF` return a temporary-unavailable response. An unknown payment method code returns `payment method tidak terdaftar`. `min_amount` defaults to `1`; `max_amount` is optional, and `NULL` means no maximum.
+
+The seeded request payment-method codes are `QRIS`, `CC`, `VA`, `VA_BNI`, `VA_BRI`, `VA_BSI`, `VA_BTN`, `VA_CIMB`, `VA_DANAMON`, `VA_MANDIRI`, and `VA_PERMATA`. Edit `payment_method_masters.provider_method_code` to change the code sent to the provider; for example, set `VA_BRI` to `VA-BRI` while its `method_type` remains `VA`.
+
+Platforms can list available payment methods with `GET /api/v1/payments/methods` using the merchant `X-API-Key`. The response contains active payment methods only and exposes only `code`, `fee` (`type` and `value`), `min_amount`, and `max_amount`. The `TRANSFER_TF` configuration row is excluded.
+
+Platforms can preview the payable amount without creating a transaction using `POST /api/v1/payments/quote` with the merchant `X-API-Key`:
+
+```json
+{
+  "payment_method": "QRIS",
+  "amount": 100000,
+  "amount_discount": 5000
+}
+```
+
+The response includes `amount`, the calculated `amount_admin`, `amount_discount`, and `amount_total` in IDR. The calculation uses the active method's current fee and amount limits from the database; this endpoint does not submit a payment to the provider.
+
+For the example above, QRIS fee `0.007` produces an admin fee of `700`, so the quote returns `amount_total: 95700` after the `5000` discount.
+
+An importable Postman collection for these platform endpoints is available at [MS Gateway Pay2U Postman collection](../docs/ms/MS%20Gateway%20Pay2U.postman_collection.json). Set its `baseUrl` and `merchantApiKey` collection variables after importing.
+
+Examples:
+
+```sql
+UPDATE payment_method_masters
+SET fee_type = 'FIXED', fee_value = 3500, max_amount = 200000000, updated_at = NOW()
+WHERE code = 'VA_BRI';
+
+-- Example only: configure a Rp10.000 minimum for VA_BRI.
+UPDATE payment_method_masters
+SET min_amount = 10000, updated_at = NOW()
+WHERE code = 'VA_BRI';
+
+UPDATE payment_method_masters
+SET fee_type = 'FIXED', fee_value = 4000, max_amount = 150000000, updated_at = NOW()
+WHERE code = 'VA_BNI';
+
+UPDATE payment_method_masters
+SET fee_type = 'FIXED', fee_value = 2500, updated_at = NOW()
+WHERE code = 'TRANSFER_TF';
+
+UPDATE payment_method_masters
+SET fee_type = 'RATE', fee_value = 0.007, max_amount = 50000000, updated_at = NOW()
+WHERE code = 'QRIS';
+
+-- Disable just VA_BRI; set is_active = TRUE to re-enable it.
+UPDATE payment_method_masters
+SET is_active = FALSE, updated_at = NOW()
+WHERE code = 'VA_BRI';
+
+-- Disable transfer inquiries; set is_active = TRUE to re-enable them.
+UPDATE payment_method_masters
+SET is_active = FALSE, updated_at = NOW()
+WHERE code = 'TRANSFER_TF';
+
+UPDATE payment_method_masters
+SET provider_method_code = 'VA-BRI', updated_at = NOW()
+WHERE code = 'VA_BRI';
+```
+
+Apply migration `000011_create_payment_master_tables` with `go run ./cmd/migrate up` before starting the updated service.
+
 ## Disbursement API
 
 Disbursements are linked to one successful payment transaction owned by the authenticated merchant. The `transaction_id` is required because the existing schema records the source payment on each disbursement. The transfer principal (`amount`) must exactly match the source payment's `amount`. The gateway calculates the disbursement `amount_total = amount + amount_admin - amount_discount` separately.
 
 Payment and disbursement endpoints require the merchant's `X-API-Key`. Merchant administration endpoints require the per-user dashboard key stored on the dashboard user record. The Pay2U callback endpoint is public and is correlated using the provider token and `merchant_reff`.
 
-### 1. Account inquiry
+### 1. Account name inquiry
 
-`POST /api/v1/disbursements/inquiry`
+`POST /api/v1/disbursements/account-inquiry` checks a beneficiary account before the platform creates a disbursement. It requires only the receiver account number and bank code; it does not create or persist a disbursement record.
+
+```json
+{
+  "receiver_account_number": "1234567890",
+  "receiver_bank": "014"
+}
+```
+
+The gateway sends Pay2U the configured `TRANSFER_TF` provider channel with default values `amount: 100000`, `amount_admin: 0`, `amount_discount: 0`, `amount_total: 100001`, and `expired_minutes: 30`. The generated provider reference and response token are not stored. On success, the response returns the account number, account holder name, bank code, and bank name when supplied by Pay2U.
+
+### 2. Submit bank transfer
+
+`POST /api/v1/disbursements/transfer`
 
 ```json
 {
   "transaction_id": "3f88f847-7237-42d7-9d52-4383a9558701",
   "merchant_reff": "payout-2026-0001",
-  "channel_code": "TF-MITRA",
   "url_redirect_merchant": "https://merchant.example.com/payouts/return",
   "receiver_account_number": "1234567890",
   "receiver_name": "Recipient Name",
   "receiver_bank": "014",
   "amount": 100000,
-  "amount_admin": 2500,
   "amount_discount": 0,
-  "amount_total": 102500,
   "note": "Payout order 2026-0001",
   "expired_minutes": 30
 }
 ```
 
-`amount_total` must equal `amount + amount_admin - amount_discount`. `channel_code` defaults to `TF-MITRA`, and `expired_minutes` defaults to 30. The gateway always sends Pay2U the static callback URL `{pay2u.callback_base_url}/api/v1/disbursements/callback/pay2u`; callers do not choose this URL. The legacy `url_listener_merchant` input is ignored. After validating a Pay2U callback, the gateway sends the final notification to the merchant's configured `webhook_url`.
+This single request replaces the former separate disbursement inquiry and transfer calls. Before calling the provider, the gateway checks that `transaction_id` belongs to the authenticated merchant and its payment status is `SUCCESS` (paid). If it is still pending or failed, the request is rejected and no provider inquiry or transfer is sent. The transfer amount must exactly match the source transaction amount.
 
-The inquiry response contains the disbursement record in `WAITING_SETTLEMENT`. The Pay2U provider token stays inside the gateway and is reused for transfer.
+The gateway calculates `amount_admin` from `payment_method_masters.code = 'TRANSFER_TF'` and calculates `amount_total = amount + amount_admin - amount_discount`; caller-supplied `amount_admin` and `amount_total` are optional and ignored. `channel_code` defaults to the `provider_method_code` on the `TRANSFER_TF` row (seeded as `TF-MITRA`), so omit it to use the database configuration. `expired_minutes` defaults to 30. After the payment check, the gateway performs the provider account inquiry and submits the transfer in this request. It returns `PROCESSING` while it waits for the provider's transfer notification. Repeating the same request will not submit a second transfer.
 
-### 2. Submit bank transfer
+The gateway always sends Pay2U the static callback URL `{pay2u.callback_base_url}/api/v1/disbursements/callback/pay2u`; callers do not choose this URL. The legacy `url_listener_merchant` input is ignored. After validating a provider callback, the gateway sends the final notification to the merchant's configured `webhook_url`.
 
-`POST /api/v1/disbursements/{merchant_reff}/transfer`
-
-No body is required. The gateway submits the saved inquiry details once and returns `PROCESSING` while it waits for Pay2U's transfer notification. Repeating this call will not submit a second transfer.
+Each transfer attempt is saved to `disbursements.provider_response` with a generic `status` and `message`, plus the raw response when available. Explicit provider rejections mark the disbursement `FAILED`. If the result leaves acceptance uncertain, the disbursement stays `PROCESSING` to avoid a duplicate transfer, while the response body or transport error is still saved for investigation.
 
 ### 3. Check status
 
@@ -313,6 +390,8 @@ Supported statuses are `WAITING_SETTLEMENT`, `PROCESSING`, `SUCCESS`, `FAILED`, 
 ### Pay2U transfer callback
 
 Pay2U calls `POST /api/v1/disbursements/callback/pay2u`. The gateway validates the token/reference pair and checks callback details such as channel, beneficiary, and any supplied amount fields against the saved inquiry. For success notifications, it also checks `amount_paid` against the saved `amount_total`. It stores the callback payload and updates the status, transfer date, and provider reference, then sends the final notification to the merchant's configured `webhook_url`, with `X-Paygate-Signature` when the merchant has a webhook secret.
+
+Every inbound payment or disbursement callback is also recorded in `inbound_requests`: `created_at` is the request receive time, `headers` and `request_payload` contain the incoming request, and `response_status` and `response_payload` contain the final HTTP response returned to the provider. These rows are saved synchronously before the callback response is sent. `webhook_dispatches` and `webhook_dispatch_logs` are for the separate outbound notifications sent to merchants.
 
 Configure the Pay2U paths in `config.yml` under `pay2u.transfer_bank_inquiry_url` and `pay2u.transfer_bank_url`, and set `pay2u.callback_base_url` to a public base URL for this service. Apply the new `000009_create_disbursements_table` migration before starting the new endpoints:
 

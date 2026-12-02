@@ -91,7 +91,7 @@ func (c *Client) AccountInquiry(ctx context.Context, input *provider.BankTransfe
 			continue
 		}
 		if response.RC != "00" {
-			return nil, &provider.APIError{Code: response.RC, Description: response.RD}
+			return nil, &provider.APIError{Code: response.RC, Description: response.RD, ResponseBody: rawResponse}
 		}
 
 		var data bankInquiryData
@@ -150,12 +150,12 @@ func (c *Client) AccountTransfer(ctx context.Context, request provider.BankTrans
 		return nil, err
 	}
 	if response.RC != "00" {
-		return nil, &provider.APIError{Code: response.RC, Description: response.RD}
+		return nil, &provider.APIError{Code: response.RC, Description: response.RD, ResponseBody: rawResponse}
 	}
 
 	var data bankTransferData
 	if err := json.Unmarshal(response.Data, &data); err != nil {
-		return nil, &provider.OutcomeUnknownError{Err: fmt.Errorf("decode account transfer data: %w", err)}
+		return nil, &provider.OutcomeUnknownError{Err: fmt.Errorf("decode account transfer data: %w", err), ResponseBody: rawResponse}
 	}
 	if data.Token == "" {
 		data.Token = request.Token
@@ -228,12 +228,24 @@ func (c *Client) postBankRequest(ctx context.Context, requestType string, attemp
 	responseBytes, _ := io.ReadAll(resp.Body)
 	c.recordOutbound(ctx, requestType, attempt, reqURL, http.MethodPost, headers, bodyBytes, resp.StatusCode, responseBytes, latency)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, responseBytes, &provider.OutcomeUnknownError{Err: fmt.Errorf("%s returned HTTP %d: %s", requestType, resp.StatusCode, string(responseBytes))}
+		var response pay2uResponse
+		if json.Unmarshal(responseBytes, &response) == nil && response.RC != "" && response.RC != "00" {
+			return &response, responseBytes, &provider.APIError{
+				Code:         response.RC,
+				Description:  response.RD,
+				ResponseBody: responseBytes,
+			}
+		}
+		return nil, responseBytes, &provider.OutcomeUnknownError{
+			Err:          fmt.Errorf("%s returned HTTP %d: %s", requestType, resp.StatusCode, string(responseBytes)),
+			ResponseBody: responseBytes,
+			HTTPStatus:   resp.StatusCode,
+		}
 	}
 
 	var response pay2uResponse
 	if err := json.Unmarshal(responseBytes, &response); err != nil {
-		return nil, responseBytes, &provider.OutcomeUnknownError{Err: fmt.Errorf("decode %s response: %w", requestType, err)}
+		return nil, responseBytes, &provider.OutcomeUnknownError{Err: fmt.Errorf("decode %s response: %w", requestType, err), ResponseBody: responseBytes, HTTPStatus: resp.StatusCode}
 	}
 	return &response, responseBytes, nil
 }

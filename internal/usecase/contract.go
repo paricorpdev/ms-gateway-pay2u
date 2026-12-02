@@ -10,6 +10,8 @@ import (
 )
 
 type PaymentService interface {
+	ListPaymentMethods(ctx context.Context) ([]payload.PaymentMethodOption, error)
+	QuotePayment(ctx context.Context, req *payload.PaymentQuoteRequest) (*payload.PaymentQuoteResponse, error)
 	CreatePayment(ctx context.Context, req *payload.CreatePaymentRequest) (*payload.PaymentResponse, error)
 	GetPayment(ctx context.Context, identifier string) (*payload.PaymentResponse, error)
 	RefreshPayment(ctx context.Context, identifier string) (*payload.PaymentResponse, error)
@@ -27,8 +29,8 @@ type MerchantService interface {
 }
 
 type DisbursementService interface {
-	InquiryAccount(ctx context.Context, req *payload.DisbursementInquiryRequest) (*payload.DisbursementResponse, error)
-	TransferBank(ctx context.Context, merchantRef string) (*payload.DisbursementResponse, error)
+	InquiryRecipientAccount(ctx context.Context, req *payload.AccountNameInquiryRequest) (*payload.AccountNameInquiryResponse, error)
+	SubmitTransfer(ctx context.Context, req *payload.DisbursementInquiryRequest) (*payload.DisbursementResponse, error)
 	GetDisbursement(ctx context.Context, merchantRef string) (*payload.DisbursementResponse, error)
 	ListAdminDisbursements(ctx context.Context, request payload.AdminDisbursementListRequest) (*payload.PageResponse[payload.AdminDisbursementResponse], error)
 	GetAdminDisbursement(ctx context.Context, id uuid.UUID, adminID *uuid.UUID) (*payload.AdminDisbursementDetailResponse, error)

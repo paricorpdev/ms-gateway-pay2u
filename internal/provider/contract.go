@@ -13,8 +13,9 @@ const (
 )
 
 type APIError struct {
-	Code        string
-	Description string
+	Code         string
+	Description  string
+	ResponseBody []byte
 }
 
 func (e *APIError) Error() string {
@@ -24,28 +25,31 @@ func (e *APIError) Error() string {
 // OutcomeUnknownError marks a transfer request whose response did not establish
 // whether the provider accepted it. Such requests must not be submitted again.
 type OutcomeUnknownError struct {
-	Err error
+	Err          error
+	ResponseBody []byte
+	HTTPStatus   int
 }
 
 func (e *OutcomeUnknownError) Error() string { return e.Err.Error() }
 func (e *OutcomeUnknownError) Unwrap() error { return e.Err }
 
 type BillRequest struct {
-	MerchantReff      string
-	PaymentMethodCode string
-	CallbackURL       string
-	RedirectURL       string
-	BillTitle         string
-	BillDescription   string
-	CustomerName      string
-	CustomerPhone     string
-	CustomerEmail     string
-	Currency          string
-	Amount            int64
-	AmountAdmin       int64
-	AmountDiscount    int64
-	AmountTotal       int64
-	ExpiredMinutes    int
+	MerchantReff       string
+	PaymentMethodType  string
+	ProviderMethodCode string
+	CallbackURL        string
+	RedirectURL        string
+	BillTitle          string
+	BillDescription    string
+	CustomerName       string
+	CustomerPhone      string
+	CustomerEmail      string
+	Currency           string
+	Amount             int64
+	AmountAdmin        int64
+	AmountDiscount     int64
+	AmountTotal        int64
+	ExpiredMinutes     int
 }
 
 type BillResult struct {

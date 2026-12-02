@@ -125,6 +125,8 @@ func (c *RouteConfig) setupProtectedRoutes() {
 		}
 
 		payments := c.App.Group("/api/v1/payments", paymentAuthHandlers...)
+		payments.Get("/methods", c.PaymentController.ListPaymentMethods)
+		payments.Post("/quote", c.PaymentController.QuotePayment)
 		payments.Post("/", c.PaymentController.CreatePayment)
 		payments.Get("/:merchant_reff", c.PaymentController.GetPayment)
 		payments.Post("/:merchant_reff/refresh", c.PaymentController.RefreshPayment)
@@ -137,8 +139,8 @@ func (c *RouteConfig) setupProtectedRoutes() {
 		}
 
 		disbursements := c.App.Group("/api/v1/disbursements", disbursementAuthHandlers...)
-		disbursements.Post("/inquiry", c.DisbursementController.InquiryAccount)
-		disbursements.Post("/:merchant_reff/transfer", c.DisbursementController.TransferBank)
+		disbursements.Post("/account-inquiry", c.DisbursementController.InquiryRecipientAccount)
+		disbursements.Post("/transfer", c.DisbursementController.SubmitTransfer)
 		disbursements.Get("/:merchant_reff", c.DisbursementController.GetDisbursement)
 
 		adminDisbursements := c.App.Group("/api/v1/admin/disbursements", c.DashboardUserKeyMiddleware)

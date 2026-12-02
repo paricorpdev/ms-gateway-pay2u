@@ -26,6 +26,7 @@ func NewAuditMiddleware(worker *audit.AuditWorker) fiber.Handler {
 		}
 
 		start := time.Now()
+		isCallback := strings.Contains(path, "/callback/")
 
 		reqBody := bytes.Clone(ctx.Body())
 
@@ -41,6 +42,11 @@ func NewAuditMiddleware(worker *audit.AuditWorker) fiber.Handler {
 		headersJSON, _ := json.Marshal(headers)
 
 		err := ctx.Next()
+		if isCallback && err != nil {
+			// Render callback errors before taking the response snapshot so the
+			// audit row contains the same status and body that the provider gets.
+			err = ctx.App().Config().ErrorHandler(ctx, err)
+		}
 
 		respBody := bytes.Clone(ctx.Response().Body())
 
@@ -87,10 +93,10 @@ func NewAuditMiddleware(worker *audit.AuditWorker) fiber.Handler {
 			ResponsePayload: entity.JSONB(respBody),
 			LatencyMs:       time.Since(start).Milliseconds(),
 			IPAddress:       strings.Clone(ctx.IP()),
-			CreatedAt:       time.Now().UTC(),
+			CreatedAt:       start.UTC(),
 		}
 
-		if strings.Contains(path, "/callback/") {
+		if isCallback {
 			worker.RecordInboundSync(inbound)
 		} else {
 			worker.RecordInbound(inbound)

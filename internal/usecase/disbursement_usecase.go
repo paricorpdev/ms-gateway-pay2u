@@ -16,6 +16,7 @@ import (
 	"paygate/internal/model/payload"
 	"paygate/internal/provider"
 	"paygate/internal/repository"
+	"paygate/internal/utils"
 	"paygate/internal/webhook"
 
 	"github.com/google/uuid"
@@ -23,15 +24,23 @@ import (
 )
 
 type DisbursementUseCase struct {
-	db            *gorm.DB
-	disbursements repository.DisbursementRepository
-	transactions  repository.TransactionRepository
-	merchants     repository.MerchantRepository
-	provider      provider.DisbursementProvider
-	dispatches    repository.WebhookDispatchRepository
-	dispatcher    webhook.Dispatcher
-	timeLocation  *time.Location
+	db             *gorm.DB
+	disbursements  repository.DisbursementRepository
+	transactions   repository.TransactionRepository
+	merchants      repository.MerchantRepository
+	provider       provider.DisbursementProvider
+	dispatches     repository.WebhookDispatchRepository
+	dispatcher     webhook.Dispatcher
+	paymentMasters repository.PaymentMethodRepository
+	timeLocation   *time.Location
 }
+
+const (
+	accountNameInquiryAmount         int64 = 100000
+	accountNameInquiryAmountAdmin    int64 = 0
+	accountNameInquiryAmountDiscount int64 = 0
+	accountNameInquiryAmountTotal    int64 = 100001
+)
 
 func NewDisbursementUseCase(
 	db *gorm.DB,
@@ -41,6 +50,7 @@ func NewDisbursementUseCase(
 	disbursementProvider provider.DisbursementProvider,
 	dispatches repository.WebhookDispatchRepository,
 	dispatcher webhook.Dispatcher,
+	paymentMasters repository.PaymentMethodRepository,
 	timeZone string,
 ) *DisbursementUseCase {
 	timeLocation, err := time.LoadLocation(timeZone)
@@ -48,26 +58,87 @@ func NewDisbursementUseCase(
 		timeLocation = time.UTC
 	}
 	return &DisbursementUseCase{
-		db:            db,
-		disbursements: disbursements,
-		transactions:  transactions,
-		merchants:     merchants,
-		provider:      disbursementProvider,
-		dispatches:    dispatches,
-		dispatcher:    dispatcher,
-		timeLocation:  timeLocation,
+		db:             db,
+		disbursements:  disbursements,
+		transactions:   transactions,
+		merchants:      merchants,
+		provider:       disbursementProvider,
+		dispatches:     dispatches,
+		dispatcher:     dispatcher,
+		paymentMasters: paymentMasters,
+		timeLocation:   timeLocation,
 	}
 }
 
-func (u *DisbursementUseCase) InquiryAccount(ctx context.Context, req *payload.DisbursementInquiryRequest) (*payload.DisbursementResponse, error) {
-	merchant, err := merchantFromContext(ctx)
-	if err != nil {
-		return nil, err
-	}
+func (u *DisbursementUseCase) InquiryRecipientAccount(ctx context.Context, req *payload.AccountNameInquiryRequest) (*payload.AccountNameInquiryResponse, error) {
 	if u.provider == nil {
 		return nil, exception.Unavailable("disbursement provider is not configured")
 	}
 
+	transferMethod, err := u.paymentMasters.FindByCode(ctx, u.db, constants.PaymentMethodTransferTF)
+	if err != nil {
+		return nil, exception.Internal(fmt.Errorf("load transfer method master: %w", err))
+	}
+	if transferMethod == nil || transferMethod.MethodType != "TRANSFER" {
+		return nil, exception.Internal(fmt.Errorf("transfer method master %q is missing or invalid", constants.PaymentMethodTransferTF))
+	}
+	if !transferMethod.IsActive {
+		return nil, exception.Unavailable("transfer service is temporarily unavailable")
+	}
+
+	accountNumber := strings.TrimSpace(req.ReceiverAccountNumber)
+	bankCode := strings.TrimSpace(req.ReceiverBank)
+	providerRequest := &provider.BankTransferRequest{
+		MerchantReff:          "ACCOUNT-INQUIRY-" + uuid.NewString(),
+		ChannelCode:           transferMethod.ProviderMethodCode,
+		ReceiverAccountNumber: accountNumber,
+		ReceiverBank:          bankCode,
+		Amount:                accountNameInquiryAmount,
+		AmountAdmin:           accountNameInquiryAmountAdmin,
+		AmountDiscount:        accountNameInquiryAmountDiscount,
+		AmountTotal:           accountNameInquiryAmountTotal,
+		ExpiredMinutes:        30,
+	}
+
+	inquiry, err := u.provider.AccountInquiry(ctx, providerRequest)
+	if err != nil {
+		var providerErr *provider.APIError
+		if errors.As(err, &providerErr) {
+			return nil, exception.BadRequest("account inquiry was rejected")
+		}
+		return nil, exception.Unavailable("account inquiry failed; retry later")
+	}
+	if inquiry == nil {
+		return nil, exception.Unavailable("account inquiry returned no result")
+	}
+
+	if inquiry.ReceiverAccountNumber != "" {
+		accountNumber = inquiry.ReceiverAccountNumber
+	}
+	if inquiry.ReceiverBank != "" {
+		bankCode = inquiry.ReceiverBank
+	}
+	return &payload.AccountNameInquiryResponse{
+		ReceiverAccountNumber: accountNumber,
+		ReceiverName:          inquiry.ReceiverName,
+		ReceiverBank:          bankCode,
+		ReceiverBankName:      inquiry.ReceiverBankName,
+	}, nil
+}
+
+func (u *DisbursementUseCase) SubmitTransfer(ctx context.Context, req *payload.DisbursementInquiryRequest) (*payload.DisbursementResponse, error) {
+	inquiry, err := u.createDisbursementInquiry(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return u.transferBank(ctx, inquiry.MerchantReff)
+}
+
+func (u *DisbursementUseCase) createDisbursementInquiry(ctx context.Context, req *payload.DisbursementInquiryRequest) (*payload.DisbursementResponse, error) {
+	merchant, err := merchantFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
 	transactionID, err := uuid.Parse(req.TransactionID)
 	if err != nil {
 		return nil, exception.BadRequest("transaction_id must be a UUID")
@@ -81,17 +152,13 @@ func (u *DisbursementUseCase) InquiryAccount(ctx context.Context, req *payload.D
 	}
 	providerCtx := logger.WithTransactionID(ctx, transaction.ID)
 	if transaction.Status != constants.TransactionStatusSuccess {
-		return nil, exception.Conflict("disbursement inquiry requires a successful payment transaction")
+		return nil, exception.Conflict("transaction must be paid before a disbursement transfer")
+	}
+	if u.provider == nil {
+		return nil, exception.Unavailable("disbursement provider is not configured")
 	}
 	merchantWebhookURL := strings.TrimSpace(merchant.WebhookURL)
 
-	amountTotal, err := calculateDisbursementTotal(req.Amount, req.AmountAdmin, req.AmountDiscount)
-	if err != nil {
-		return nil, err
-	}
-	if req.AmountTotal != amountTotal {
-		return nil, exception.BadRequest("amount_total must equal amount + amount_admin - amount_discount")
-	}
 	if req.Amount != transaction.Amount {
 		return nil, exception.BadRequest("amount must equal the source transaction amount")
 	}
@@ -109,15 +176,39 @@ func (u *DisbursementUseCase) InquiryAccount(ctx context.Context, req *payload.D
 		return nil, exception.Internal(fmt.Errorf("find existing disbursement: %w", err))
 	}
 	if existing != nil {
-		if existing.MerchantRef == merchantRef && sameDisbursementRequest(existing, req, amountTotal, merchantWebhookURL) {
+		if existing.MerchantRef == merchantRef && sameDisbursementRequest(existing, req, merchantWebhookURL) {
 			return disbursementResponse(existing), nil
 		}
 		return nil, exception.Conflict("a disbursement already exists for this transaction")
 	}
 
+	fee, err := u.paymentMasters.FindByCode(ctx, u.db, constants.PaymentMethodTransferTF)
+	if err != nil {
+		return nil, exception.Internal(fmt.Errorf("load transfer method master: %w", err))
+	}
+	if fee == nil || fee.MethodType != "TRANSFER" {
+		return nil, exception.Internal(fmt.Errorf("transfer method master %q is missing or invalid", constants.PaymentMethodTransferTF))
+	}
+	if !fee.IsActive {
+		return nil, exception.Unavailable("transfer service is temporarily unavailable")
+	}
+	if limitErr := validateConfiguredAmountRange(req.Amount, fee.MinAmount, fee.MaxAmount); limitErr != nil {
+		return nil, limitErr
+	}
+	adminFee, err := utils.CalculateAdminFee(fee.FeeType, fee.FeeValue, req.Amount)
+	if err != nil {
+		return nil, exception.Internal(fmt.Errorf("calculate transfer fee: %w", err))
+	}
+	req.AmountAdmin = adminFee
+	amountTotal, err := calculateDisbursementTotal(req.Amount, adminFee, req.AmountDiscount)
+	if err != nil {
+		return nil, err
+	}
+	req.AmountTotal = amountTotal
+
 	channelCode := strings.TrimSpace(req.ChannelCode)
 	if channelCode == "" {
-		channelCode = "TF-MITRA"
+		channelCode = fee.ProviderMethodCode
 	}
 	expiredMinutes := req.ExpiredMinutes
 	if expiredMinutes == 0 {
@@ -142,15 +233,15 @@ func (u *DisbursementUseCase) InquiryAccount(ctx context.Context, req *payload.D
 	if err != nil {
 		var providerErr *provider.APIError
 		if errors.As(err, &providerErr) {
-			return nil, exception.BadRequest(fmt.Sprintf("Pay2U account inquiry rejected (%s): %s", providerErr.Code, providerErr.Description))
+			return nil, exception.BadRequest("account inquiry was rejected")
 		}
-		return nil, exception.Unavailable(fmt.Sprintf("Pay2U account inquiry failed: %v", err))
+		return nil, exception.Unavailable("account inquiry failed; retry later")
 	}
 	if inquiry.Token == "" {
-		return nil, exception.Unavailable("Pay2U account inquiry did not return a transaction token")
+		return nil, exception.Unavailable("account inquiry did not return a valid transaction token")
 	}
 	if inquiry.AmountTotal != 0 && inquiry.AmountTotal != amountTotal {
-		return nil, exception.Conflict("Pay2U account inquiry amount_total does not match the requested amount_total")
+		return nil, exception.Conflict("account inquiry amount_total does not match the requested amount_total")
 	}
 
 	now := time.Now().UTC()
@@ -202,15 +293,11 @@ func (u *DisbursementUseCase) InquiryAccount(ctx context.Context, req *payload.D
 	return disbursementResponse(disbursement), nil
 }
 
-func (u *DisbursementUseCase) TransferBank(ctx context.Context, merchantRef string) (*payload.DisbursementResponse, error) {
+func (u *DisbursementUseCase) transferBank(ctx context.Context, merchantRef string) (*payload.DisbursementResponse, error) {
 	merchant, err := merchantFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if u.provider == nil {
-		return nil, exception.Unavailable("disbursement provider is not configured")
-	}
-
 	var disbursement *entity.Disbursement
 	var alreadySubmitted bool
 	err = u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -244,7 +331,10 @@ func (u *DisbursementUseCase) TransferBank(ctx context.Context, merchantRef stri
 			return exception.Internal(fmt.Errorf("find source transaction: %w", err))
 		}
 		if sourceTransaction == nil || sourceTransaction.Status != constants.TransactionStatusSuccess {
-			return exception.Conflict("source transaction is not settled")
+			return exception.Conflict("transaction must be paid before a disbursement transfer")
+		}
+		if u.provider == nil {
+			return exception.Unavailable("disbursement provider is not configured")
 		}
 
 		now := time.Now().UTC()
@@ -261,7 +351,9 @@ func (u *DisbursementUseCase) TransferBank(ctx context.Context, merchantRef stri
 		return nil, err
 	}
 	if alreadySubmitted {
-		return disbursementResponse(disbursement), nil
+		response := disbursementResponse(disbursement)
+		response.Message = transferMessageForStatus(disbursement.Status)
+		return response, nil
 	}
 
 	providerRequest := provider.BankTransferRequest{
@@ -286,24 +378,34 @@ func (u *DisbursementUseCase) TransferBank(ctx context.Context, merchantRef stri
 		var providerErr *provider.APIError
 		if errors.As(err, &providerErr) {
 			failedAt := time.Now().UTC()
-			responseBody, _ := json.Marshal(map[string]string{"code": providerErr.Code, "description": providerErr.Description})
+			providerResponse := transferFailurePayload(err)
 			if updateErr := u.disbursements.Update(ctx, u.db, disbursement.ID, map[string]any{
 				"status":            constants.DisbursementStatusFailed,
-				"provider_response": entity.JSONB(responseBody),
+				"provider_response": providerResponse,
 				"updated_at":        failedAt,
 			}); updateErr != nil {
 				return nil, exception.Internal(fmt.Errorf("save rejected disbursement status: %w", updateErr))
 			}
 			disbursement.Status = constants.DisbursementStatusFailed
-			disbursement.ProviderResponse = entity.JSONB(responseBody)
-			return disbursementResponse(disbursement), nil
+			disbursement.ProviderResponse = providerResponse
+			response := disbursementResponse(disbursement)
+			response.Message = "Transfer request failed"
+			return response, nil
 		}
 
 		var unknownOutcome *provider.OutcomeUnknownError
 		if errors.As(err, &unknownOutcome) {
-			// A timeout can happen after Pay2U accepted the request. Keep PROCESSING
+			// A timeout can happen after the request was accepted. Keep PROCESSING
 			// and wait for the provider notification instead of risking a duplicate transfer.
-			return nil, exception.Unavailable("transfer status is pending provider confirmation; check the disbursement status before retrying")
+			providerResponse := transferFailurePayload(err)
+			if updateErr := u.disbursements.Update(ctx, u.db, disbursement.ID, map[string]any{
+				"provider_response": providerResponse,
+				"updated_at":        time.Now().UTC(),
+			}); updateErr != nil {
+				return nil, exception.Internal(fmt.Errorf("save unknown disbursement transfer outcome: %w", updateErr))
+			}
+			disbursement.ProviderResponse = providerResponse
+			return nil, exception.Unavailable("transfer outcome is pending confirmation; check the disbursement status before retrying")
 		}
 
 		status := constants.DisbursementStatusWaitingSettlement
@@ -311,24 +413,31 @@ func (u *DisbursementUseCase) TransferBank(ctx context.Context, merchantRef stri
 			status = constants.DisbursementStatusFailed
 		}
 		updatedAt := time.Now().UTC()
+		providerResponse := transferFailurePayload(err)
 		if updateErr := u.disbursements.Update(ctx, u.db, disbursement.ID, map[string]any{
-			"status":         status,
-			"transferred_at": nil,
-			"updated_at":     updatedAt,
+			"status":            status,
+			"transferred_at":    nil,
+			"provider_response": providerResponse,
+			"updated_at":        updatedAt,
 		}); updateErr != nil {
 			return nil, exception.Internal(fmt.Errorf("save disbursement transfer error: %w", updateErr))
 		}
 		disbursement.Status = status
 		disbursement.TransferredAt = nil
+		disbursement.ProviderResponse = providerResponse
 		if status == constants.DisbursementStatusFailed {
-			return disbursementResponse(disbursement), nil
+			response := disbursementResponse(disbursement)
+			response.Message = "Transfer request failed"
+			return response, nil
 		}
-		return nil, exception.Unavailable("Pay2U transfer was not submitted; retry the transfer after resolving the provider error")
+		return nil, exception.Unavailable("transfer request was not submitted; retry after resolving the error")
 	}
 
+	transferMessage := "Transfer request accepted; awaiting completion confirmation"
+	providerResponse := transferResultPayload("success", transferMessage, result.RawResponse, 0)
 	updates := map[string]any{
 		"status":            constants.DisbursementStatusProcessing,
-		"provider_response": entity.JSONB(result.RawResponse),
+		"provider_response": providerResponse,
 		"updated_at":        time.Now().UTC(),
 	}
 	if result.ReferenceNo != "" {
@@ -348,8 +457,10 @@ func (u *DisbursementUseCase) TransferBank(ctx context.Context, merchantRef stri
 		return nil, exception.Internal(fmt.Errorf("save provider transfer response: %w", err))
 	}
 	disbursement.Status = constants.DisbursementStatusProcessing
-	disbursement.ProviderResponse = entity.JSONB(result.RawResponse)
-	return disbursementResponse(disbursement), nil
+	disbursement.ProviderResponse = providerResponse
+	response := disbursementResponse(disbursement)
+	response.Message = transferMessage
+	return response, nil
 }
 
 func (u *DisbursementUseCase) GetDisbursement(ctx context.Context, merchantRef string) (*payload.DisbursementResponse, error) {
@@ -665,14 +776,12 @@ func calculateDisbursementTotal(amount, amountAdmin, amountDiscount int64) (int6
 	return total, nil
 }
 
-func sameDisbursementRequest(existing *entity.Disbursement, req *payload.DisbursementInquiryRequest, amountTotal int64, merchantWebhookURL string) bool {
+func sameDisbursementRequest(existing *entity.Disbursement, req *payload.DisbursementInquiryRequest, merchantWebhookURL string) bool {
 	return existing.BeneficiaryAccountRef == strings.TrimSpace(req.ReceiverAccount) &&
 		existing.BeneficiaryName == strings.TrimSpace(req.ReceiverName) &&
 		existing.BeneficiaryBankCode == strings.TrimSpace(req.ReceiverBank) &&
 		existing.Amount == req.Amount &&
-		existing.AmountAdmin == req.AmountAdmin &&
 		existing.AmountDiscount == req.AmountDiscount &&
-		existing.AmountTotal == amountTotal && req.AmountTotal == amountTotal &&
 		existing.URLListenerMerchant == merchantWebhookURL &&
 		existing.URLRedirectMerchant == strings.TrimSpace(req.URLRedirectMerchant) &&
 		existing.Note == strings.TrimSpace(req.Note)
@@ -707,6 +816,61 @@ func disbursementResponse(disbursement *entity.Disbursement) *payload.Disburseme
 		response.TransferDate = disbursement.TransferredAt.Format(time.RFC3339)
 	}
 	return response
+}
+
+func transferFailurePayload(err error) entity.JSONB {
+	var providerErr *provider.APIError
+	if errors.As(err, &providerErr) {
+		responseBody := providerErr.ResponseBody
+		if len(responseBody) == 0 {
+			responseBody, _ = json.Marshal(map[string]string{
+				"code":        providerErr.Code,
+				"description": providerErr.Description,
+			})
+		}
+		return transferResultPayload("error", "Transfer request failed", responseBody, 0)
+	}
+
+	var unknownOutcome *provider.OutcomeUnknownError
+	if errors.As(err, &unknownOutcome) {
+		return transferResultPayload("pending", "Transfer outcome pending confirmation", unknownOutcome.ResponseBody, unknownOutcome.HTTPStatus)
+	}
+
+	return transferResultPayload("error", "Transfer request failed", nil, 0)
+}
+
+func transferResultPayload(status, message string, responseBody []byte, httpStatus int) entity.JSONB {
+	result := map[string]any{
+		"status":  status,
+		"message": message,
+	}
+	if len(responseBody) > 0 {
+		if json.Valid(responseBody) {
+			result["response"] = json.RawMessage(responseBody)
+		} else {
+			result["response"] = string(responseBody)
+		}
+	}
+	if httpStatus > 0 {
+		result["http_status"] = httpStatus
+	}
+	response, _ := json.Marshal(result)
+	return entity.JSONB(response)
+}
+
+func transferMessageForStatus(status string) string {
+	switch status {
+	case constants.DisbursementStatusProcessing:
+		return "Transfer request accepted; awaiting completion confirmation"
+	case constants.DisbursementStatusSuccess:
+		return "Transfer completed successfully"
+	case constants.DisbursementStatusFailed:
+		return "Transfer request failed"
+	case constants.DisbursementStatusCancelled:
+		return "Transfer was cancelled"
+	default:
+		return "Transfer request is not ready"
+	}
 }
 
 func mapDisbursementCallbackStatus(status int) (string, error) {

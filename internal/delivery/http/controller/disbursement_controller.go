@@ -23,7 +23,23 @@ func NewDisbursementController(disbursementUC usecase.DisbursementService) *Disb
 	return &DisbursementController{disbursementUC: disbursementUC}
 }
 
-func (c *DisbursementController) InquiryAccount(ctx *fiber.Ctx) error {
+func (c *DisbursementController) InquiryRecipientAccount(ctx *fiber.Ctx) error {
+	var req payload.AccountNameInquiryRequest
+	if err := ctx.BodyParser(&req); err != nil {
+		return exception.BadRequest("invalid request body").Wrap(err)
+	}
+	if err := req.Validate(); err != nil {
+		return err
+	}
+
+	result, err := c.disbursementUC.InquiryRecipientAccount(ctx.UserContext(), &req)
+	if err != nil {
+		return err
+	}
+	return response.OK(ctx, result)
+}
+
+func (c *DisbursementController) SubmitTransfer(ctx *fiber.Ctx) error {
 	var req payload.DisbursementInquiryRequest
 	if err := ctx.BodyParser(&req); err != nil {
 		return exception.BadRequest("invalid request body").Wrap(err)
@@ -32,20 +48,7 @@ func (c *DisbursementController) InquiryAccount(ctx *fiber.Ctx) error {
 		return err
 	}
 
-	result, err := c.disbursementUC.InquiryAccount(ctx.UserContext(), &req)
-	if err != nil {
-		return err
-	}
-	ctx.Locals(constants.LocalsTransactionID, result.TransactionID)
-	return response.Created(ctx, result)
-}
-
-func (c *DisbursementController) TransferBank(ctx *fiber.Ctx) error {
-	merchantRef, err := c.merchantRef(ctx)
-	if err != nil {
-		return err
-	}
-	result, err := c.disbursementUC.TransferBank(ctx.UserContext(), merchantRef)
+	result, err := c.disbursementUC.SubmitTransfer(ctx.UserContext(), &req)
 	if err != nil {
 		return err
 	}
