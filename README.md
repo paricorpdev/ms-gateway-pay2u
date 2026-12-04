@@ -274,13 +274,21 @@ Platforms can preview the payable amount without creating a transaction using `P
 {
   "payment_method": "QRIS",
   "amount": 100000,
+  "amount_platform_fee": 5000,
+  "amount_bundling_fee": 35000,
+  "bundling_details": [
+    { "type": "LOGISTICS", "amount": 25000 },
+    { "type": "INSURANCE", "amount": 10000 }
+  ],
   "amount_discount": 5000
 }
 ```
 
-The response includes `amount`, the calculated `amount_admin`, `amount_discount`, and `amount_total` in IDR. The calculation uses the active method's current fee and amount limits from the database; this endpoint does not submit a payment to the provider.
+The response includes `amount_admin_provider`, `amount_platform_fee`, `amount_bundling_fee`, `bundling_details`, `amount_discount`, and `amount_total` in IDR. `amount_admin_provider` is calculated using the active method's fee in the database. The bundling amount must equal the sum of the supplied detail amounts. This endpoint does not submit a payment to the provider.
 
-For the example above, QRIS fee `0.007` produces an admin fee of `700`, so the quote returns `amount_total: 95700` after the `5000` discount.
+For the example above, QRIS fee `0.007` produces `amount_admin_provider: 700`; the quote returns `amount_total: 135700` after adding the platform and bundling fees and subtracting the `5000` discount.
+
+Create payment requests accept the same `amount_platform_fee`, `amount_bundling_fee`, and `bundling_details` fields. The gateway stores the fees separately and sends Pay2U their combined value in Pay2U's `amount_admin` field. The merchant response and webhook use `amount_admin_provider` for the provider fee.
 
 An importable Postman collection for these platform endpoints is available at [MS Gateway Pay2U Postman collection](../docs/ms/MS%20Gateway%20Pay2U.postman_collection.json). Set its `baseUrl` and `merchantApiKey` collection variables after importing.
 
@@ -323,7 +331,7 @@ SET provider_method_code = 'VA-BRI', updated_at = NOW()
 WHERE code = 'VA_BRI';
 ```
 
-Apply migration `000011_create_payment_master_tables` with `go run ./cmd/migrate up` before starting the updated service.
+Apply migrations `000011_create_payment_master_tables`, `000012_split_transaction_fees`, and `000013_remove_unused_disbursement_retry_lock_columns` with `go run ./cmd/migrate up` before starting the updated service.
 
 ## Disbursement API
 

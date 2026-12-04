@@ -85,18 +85,26 @@ func (u *PaymentUseCase) QuotePayment(ctx context.Context, req *payload.PaymentQ
 		return nil, err
 	}
 
-	adminFee, amountTotal, err := calculatePaymentAmounts(method, req.Amount, req.AmountDiscount)
+	platformFee := req.AmountPlatformFee
+	adminProviderFee, _, amountTotal, err := calculatePaymentAmounts(method, req.Amount, req.AmountDiscount, platformFee, req.AmountBundlingFee)
 	if err != nil {
 		return nil, err
 	}
+	bundlingDetails := req.BundlingDetails
+	if bundlingDetails == nil {
+		bundlingDetails = []payload.BundlingDetail{}
+	}
 
 	return &payload.PaymentQuoteResponse{
-		PaymentMethod:  method.Code,
-		Amount:         req.Amount,
-		AmountAdmin:    adminFee,
-		AmountDiscount: req.AmountDiscount,
-		AmountTotal:    amountTotal,
-		Currency:       constants.CurrencyIDR,
+		PaymentMethod:       method.Code,
+		Amount:              req.Amount,
+		AmountAdminProvider: adminProviderFee,
+		AmountPlatformFee:   platformFee,
+		AmountBundlingFee:   req.AmountBundlingFee,
+		BundlingDetails:     bundlingDetails,
+		AmountDiscount:      req.AmountDiscount,
+		AmountTotal:         amountTotal,
+		Currency:            constants.CurrencyIDR,
 	}, nil
 }
 
@@ -188,12 +196,19 @@ func (u *PaymentUseCase) CreatePayment(ctx context.Context, req *payload.CreateP
 	if existingReff != nil {
 		return nil, exception.Conflict(fmt.Sprintf("transaction with merchant_reff %q already exists", merchantReff))
 	}
-	adminFee, amountTotal, err := calculatePaymentAmounts(method, req.Amount, req.AmountDiscount)
+	platformFee := req.AmountPlatformFee
+	adminProviderFee, amountAdminForPay2U, amountTotal, err := calculatePaymentAmounts(method, req.Amount, req.AmountDiscount, platformFee, req.AmountBundlingFee)
 	if err != nil {
 		return nil, err
 	}
-	req.AmountAdmin = adminFee
-	req.AmountTotal = amountTotal
+	bundlingDetails := req.BundlingDetails
+	if bundlingDetails == nil {
+		bundlingDetails = []payload.BundlingDetail{}
+	}
+	bundlingDetailsJSON, err := json.Marshal(bundlingDetails)
+	if err != nil {
+		return nil, exception.Internal(fmt.Errorf("encode bundling details: %w", err))
+	}
 
 	currency := constants.CurrencyIDR
 
@@ -215,9 +230,9 @@ func (u *PaymentUseCase) CreatePayment(ctx context.Context, req *payload.CreateP
 		CustomerEmail:      req.CustomerEmail,
 		Currency:           currency,
 		Amount:             req.Amount,
-		AmountAdmin:        req.AmountAdmin,
+		AmountAdmin:        amountAdminForPay2U,
 		AmountDiscount:     req.AmountDiscount,
-		AmountTotal:        req.AmountTotal,
+		AmountTotal:        amountTotal,
 		ExpiredMinutes:     req.ExpiredMinutes,
 	}
 
@@ -227,26 +242,29 @@ func (u *PaymentUseCase) CreatePayment(ctx context.Context, req *payload.CreateP
 	}
 
 	tx := &entity.Transaction{
-		ID:              uuid.New(),
-		MerchantID:      &merchant.ID,
-		RequestID:       requestID,
-		Provider:        p.Name(),
-		ProviderToken:   billResult.Token,
-		MerchantReff:    merchantReff,
-		PaymentMethod:   req.PaymentMethod,
-		PaymentCode:     billResult.PaymentCode,
-		Status:          constants.TransactionStatusPending,
-		Amount:          req.Amount,
-		AmountAdmin:     req.AmountAdmin,
-		AmountDiscount:  req.AmountDiscount,
-		AmountTotal:     req.AmountTotal,
-		Currency:        currency,
-		CustomerName:    req.CustomerName,
-		CustomerPhone:   req.CustomerPhone,
-		CustomerEmail:   req.CustomerEmail,
-		BillTitle:       req.BillTitle,
-		BillDescription: req.BillDescription,
-		ExpiredAt:       expiredAt,
+		ID:                  uuid.New(),
+		MerchantID:          &merchant.ID,
+		RequestID:           requestID,
+		Provider:            p.Name(),
+		ProviderToken:       billResult.Token,
+		MerchantReff:        merchantReff,
+		PaymentMethod:       req.PaymentMethod,
+		PaymentCode:         billResult.PaymentCode,
+		Status:              constants.TransactionStatusPending,
+		Amount:              req.Amount,
+		AmountAdminProvider: adminProviderFee,
+		AmountPlatformFee:   platformFee,
+		AmountBundlingFee:   req.AmountBundlingFee,
+		BundlingDetails:     entity.JSONB(bundlingDetailsJSON),
+		AmountDiscount:      req.AmountDiscount,
+		AmountTotal:         amountTotal,
+		Currency:            currency,
+		CustomerName:        req.CustomerName,
+		CustomerPhone:       req.CustomerPhone,
+		CustomerEmail:       req.CustomerEmail,
+		BillTitle:           req.BillTitle,
+		BillDescription:     req.BillDescription,
+		ExpiredAt:           expiredAt,
 	}
 
 	if err := u.txRepo.Create(ctx, u.db, tx); err != nil {
@@ -509,18 +527,21 @@ func (u *PaymentUseCase) triggerMerchantWebhook(ctx context.Context, tx *entity.
 	}
 
 	payloadMap := map[string]any{
-		"event":           eventType,
-		"payment_id":      tx.ID.String(),
-		"merchant_reff":   tx.MerchantReff,
-		"payment_method":  tx.PaymentMethod,
-		"payment_code":    tx.PaymentCode,
-		"amount":          tx.Amount,
-		"amount_admin":    tx.AmountAdmin,
-		"amount_discount": tx.AmountDiscount,
-		"amount_total":    tx.AmountTotal,
-		"currency":        tx.Currency,
-		"status":          tx.Status,
-		"payment_reff":    paymentReff,
+		"event":                 eventType,
+		"payment_id":            tx.ID.String(),
+		"merchant_reff":         tx.MerchantReff,
+		"payment_method":        tx.PaymentMethod,
+		"payment_code":          tx.PaymentCode,
+		"amount":                tx.Amount,
+		"amount_admin_provider": tx.AmountAdminProvider,
+		"amount_platform_fee":   tx.AmountPlatformFee,
+		"amount_bundling_fee":   tx.AmountBundlingFee,
+		"bundling_details":      json.RawMessage(tx.BundlingDetails),
+		"amount_discount":       tx.AmountDiscount,
+		"amount_total":          tx.AmountTotal,
+		"currency":              tx.Currency,
+		"status":                tx.Status,
+		"payment_reff":          paymentReff,
 	}
 
 	if tx.PaidAt != nil {

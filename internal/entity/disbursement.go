@@ -39,11 +39,8 @@ type Disbursement struct {
 	InquiryAt     *time.Time `json:"inquiry_at,omitempty"`
 	TransferredAt *time.Time `json:"transferred_at,omitempty"`
 
-	Attempts    int        `gorm:"not null;default:0" json:"attempts"`
-	MaxAttempts int        `gorm:"not null;default:3" json:"max_attempts"`
-	NextRetryAt *time.Time `gorm:"index" json:"next_retry_at,omitempty"`
-	LockedUntil *time.Time `gorm:"index" json:"locked_until,omitempty"`
-	LockedBy    *string    `gorm:"size:100" json:"locked_by,omitempty"`
+	Attempts    int `gorm:"not null;default:0" json:"attempts"`
+	MaxAttempts int `gorm:"not null;default:3" json:"max_attempts"`
 
 	// Provider result
 	ProviderResponse JSONB      `gorm:"type:jsonb" json:"provider_response,omitempty"`

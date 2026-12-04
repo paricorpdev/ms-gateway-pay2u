@@ -104,18 +104,21 @@ func (j *ExpiryJob) processExpiredTransaction(ctx context.Context, tx *entity.Tr
 	}
 
 	payloadMap := map[string]any{
-		"event":           constants.WebhookEventPaymentExpired,
-		"payment_id":      tx.ID.String(),
-		"merchant_reff":   tx.MerchantReff,
-		"payment_method":  tx.PaymentMethod,
-		"payment_code":    tx.PaymentCode,
-		"amount":          tx.Amount,
-		"amount_admin":    tx.AmountAdmin,
-		"amount_discount": tx.AmountDiscount,
-		"amount_total":    tx.AmountTotal,
-		"currency":        tx.Currency,
-		"status":          constants.TransactionStatusExpired,
-		"expired_at":      expiredAtStr,
+		"event":                 constants.WebhookEventPaymentExpired,
+		"payment_id":            tx.ID.String(),
+		"merchant_reff":         tx.MerchantReff,
+		"payment_method":        tx.PaymentMethod,
+		"payment_code":          tx.PaymentCode,
+		"amount":                tx.Amount,
+		"amount_admin_provider": tx.AmountAdminProvider,
+		"amount_platform_fee":   tx.AmountPlatformFee,
+		"amount_bundling_fee":   tx.AmountBundlingFee,
+		"bundling_details":      json.RawMessage(tx.BundlingDetails),
+		"amount_discount":       tx.AmountDiscount,
+		"amount_total":          tx.AmountTotal,
+		"currency":              tx.Currency,
+		"status":                constants.TransactionStatusExpired,
+		"expired_at":            expiredAtStr,
 	}
 
 	payloadBytes, err := json.Marshal(payloadMap)
