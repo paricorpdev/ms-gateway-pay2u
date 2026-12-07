@@ -36,7 +36,13 @@ ms-paygate/
     │       ├── controller/        # HTTP controllers (Payment, Merchant, Health)
     │       ├── middleware/        # Middlewares (API Key, Audit, Request ID, Timeout)
     │       ├── response/          # Response helper and error handler
-    │       └── route/             # Route groups and route registration
+    │       └── route/
+    │           ├── route.go                 # Middleware pipeline and route composition
+    │           ├── system_routes.go         # Health, metrics, and API docs
+    │           ├── provider_routes.go       # Provider route composition and legacy aliases
+    │           ├── pay2u_routes.go          # Pay2U route group
+    │           ├── merchant_routes.go      # Merchant-facing payment and payout APIs
+    │           └── dashboard_routes.go     # Dashboard merchant and payout APIs
     ├── entity/                    # GORM entity models and types
     ├── exception/                 # Application error types
     ├── model/
@@ -47,6 +53,21 @@ ms-paygate/
     ├── repository/                # Data access layer for PostgreSQL and Redis
     └── usecase/                   # Business logic layer
 ```
+
+## HTTP Route Modules
+
+Public application APIs stay provider-neutral. A merchant creates or checks payments through `/api/v1/payments` and disbursements through `/api/v1/disbursements`; the gateway selects the configured provider behind those routes. Dashboard APIs are registered separately under `/api/v1/admin` and use the dashboard user's key.
+
+Each provider owns its callback route group:
+
+| Route | Purpose |
+| --- | --- |
+| `POST /api/v1/providers/pay2u/payments/callback` | Pay2U payment notifications |
+| `POST /api/v1/providers/pay2u/disbursements/callback` | Pay2U transfer notifications |
+
+Pay2U-generated callbacks now use these paths. The previous `/api/v1/payments/callback/{provider}` and `/api/v1/disbursements/callback/{provider}` paths remain available as compatibility aliases for provider requests already in flight.
+
+Route registration is divided by audience and provider in `internal/delivery/http/route`: `merchant_routes.go` owns merchant APIs, `dashboard_routes.go` owns dashboard APIs, and `pay2u_routes.go` registers the Pay2U group with its payment and disbursement callbacks. When another provider is integrated, it can get its own route module. Provider adapters live under `internal/provider/{name}` and implement the shared contracts in `internal/provider/contract.go` where applicable.
 
 ## Configuration
 
@@ -375,7 +396,7 @@ This single request replaces the former separate disbursement inquiry and transf
 
 The gateway calculates `amount_admin` from `payment_method_masters.code = 'TRANSFER_TF'` and calculates `amount_total = amount + amount_admin - amount_discount`; caller-supplied `amount_admin` and `amount_total` are optional and ignored. `channel_code` defaults to the `provider_method_code` on the `TRANSFER_TF` row (seeded as `TF-MITRA`), so omit it to use the database configuration. `expired_minutes` defaults to 30. After the payment check, the gateway performs the provider account inquiry and submits the transfer in this request. It returns `PROCESSING` while it waits for the provider's transfer notification. Repeating the same request will not submit a second transfer.
 
-The gateway always sends Pay2U the static callback URL `{pay2u.callback_base_url}/api/v1/disbursements/callback/pay2u`; callers do not choose this URL. The legacy `url_listener_merchant` input is ignored. After validating a provider callback, the gateway sends the final notification to the merchant's configured `webhook_url`.
+The gateway always sends Pay2U the static callback URL `{pay2u.callback_base_url}/api/v1/providers/pay2u/disbursements/callback`; callers do not choose this URL. The legacy `url_listener_merchant` input is ignored. After validating a provider callback, the gateway sends the final notification to the merchant's configured `webhook_url`.
 
 Each transfer attempt is saved to `disbursements.provider_response` with a generic `status` and `message`, plus the raw response when available. Explicit provider rejections mark the disbursement `FAILED`. If the result leaves acceptance uncertain, the disbursement stays `PROCESSING` to avoid a duplicate transfer, while the response body or transport error is still saved for investigation.
 
@@ -397,7 +418,7 @@ Supported statuses are `WAITING_SETTLEMENT`, `PROCESSING`, `SUCCESS`, `FAILED`, 
 
 ### Pay2U transfer callback
 
-Pay2U calls `POST /api/v1/disbursements/callback/pay2u`. The gateway validates the token/reference pair and checks callback details such as channel, beneficiary, and any supplied amount fields against the saved inquiry. For success notifications, it also checks `amount_paid` against the saved `amount_total`. It stores the callback payload and updates the status, transfer date, and provider reference, then sends the final notification to the merchant's configured `webhook_url`, with `X-Paygate-Signature` when the merchant has a webhook secret.
+Pay2U calls `POST /api/v1/providers/pay2u/disbursements/callback`. The gateway validates the token/reference pair and checks callback details such as channel, beneficiary, and any supplied amount fields against the saved inquiry. For success notifications, it also checks `amount_paid` against the saved `amount_total`. It stores the callback payload and updates the status, transfer date, and provider reference, then sends the final notification to the merchant's configured `webhook_url`, with `X-Paygate-Signature` when the merchant has a webhook secret. The previous `/api/v1/disbursements/callback/pay2u` URL remains available as an alias.
 
 Every inbound payment or disbursement callback is also recorded in `inbound_requests`: `created_at` is the request receive time, `headers` and `request_payload` contain the incoming request, and `response_status` and `response_payload` contain the final HTTP response returned to the provider. These rows are saved synchronously before the callback response is sent. `webhook_dispatches` and `webhook_dispatch_logs` are for the separate outbound notifications sent to merchants.
 

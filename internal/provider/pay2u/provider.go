@@ -25,7 +25,7 @@ func (p *Provider) Name() string {
 
 func (p *Provider) resolveListenerURL(reqCallbackURL string) string {
 	if p.client != nil && p.client.config.CallbackBaseURL != "" {
-		return fmt.Sprintf("%s/api/v1/payments/callback/pay2u", strings.TrimRight(p.client.config.CallbackBaseURL, "/"))
+		return fmt.Sprintf("%s/api/v1/providers/pay2u/payments/callback", strings.TrimRight(p.client.config.CallbackBaseURL, "/"))
 	}
 	return reqCallbackURL
 }

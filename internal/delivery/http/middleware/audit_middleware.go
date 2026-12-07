@@ -26,7 +26,7 @@ func NewAuditMiddleware(worker *audit.AuditWorker) fiber.Handler {
 		}
 
 		start := time.Now()
-		isCallback := strings.Contains(path, "/callback/")
+		isCallback := isProviderCallbackPath(path)
 
 		reqBody := bytes.Clone(ctx.Body())
 
@@ -70,11 +70,8 @@ func NewAuditMiddleware(worker *audit.AuditWorker) fiber.Handler {
 		if sourceService == "" {
 			sourceService = ctx.Get("X-Service-Name")
 		}
-		if sourceService == "" && strings.Contains(path, "/callback/") {
-			segments := strings.Split(strings.Trim(path, "/"), "/")
-			if len(segments) > 0 {
-				sourceService = strings.Clone(segments[len(segments)-1])
-			}
+		if sourceService == "" && isCallback {
+			sourceService = callbackProviderName(path)
 		}
 		if sourceService == "" {
 			sourceService = ctx.Get("User-Agent")
@@ -104,4 +101,26 @@ func NewAuditMiddleware(worker *audit.AuditWorker) fiber.Handler {
 
 		return err
 	}
+}
+
+func isProviderCallbackPath(path string) bool {
+	for _, segment := range strings.Split(strings.Trim(path, "/"), "/") {
+		if segment == "callback" {
+			return true
+		}
+	}
+	return false
+}
+
+func callbackProviderName(path string) string {
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	for index, segment := range segments {
+		if segment == "providers" && index+1 < len(segments) {
+			return strings.Clone(segments[index+1])
+		}
+		if segment == "callback" && index+1 < len(segments) {
+			return strings.Clone(segments[index+1])
+		}
+	}
+	return ""
 }

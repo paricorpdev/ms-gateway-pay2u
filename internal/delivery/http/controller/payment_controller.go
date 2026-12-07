@@ -108,7 +108,16 @@ func (c *PaymentController) RefreshPayment(ctx *fiber.Ctx) error {
 }
 
 func (c *PaymentController) HandleCallback(ctx *fiber.Ctx) error {
-	providerName := ctx.Params("provider")
+	return c.handleCallback(ctx, ctx.Params("provider"))
+}
+
+func (c *PaymentController) CallbackHandler(providerName string) fiber.Handler {
+	return func(ctx *fiber.Ctx) error {
+		return c.handleCallback(ctx, providerName)
+	}
+}
+
+func (c *PaymentController) handleCallback(ctx *fiber.Ctx, providerName string) error {
 	rawBody := ctx.Body()
 
 	if err := c.paymentUC.HandleCallback(ctx.UserContext(), providerName, rawBody); err != nil {

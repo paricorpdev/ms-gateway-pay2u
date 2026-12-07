@@ -117,12 +117,22 @@ func (c *DisbursementController) GetAdmin(ctx *fiber.Ctx) error {
 }
 
 func (c *DisbursementController) HandleCallback(ctx *fiber.Ctx) error {
+	return c.handleCallback(ctx, ctx.Params("provider"))
+}
+
+func (c *DisbursementController) CallbackHandler(providerName string) fiber.Handler {
+	return func(ctx *fiber.Ctx) error {
+		return c.handleCallback(ctx, providerName)
+	}
+}
+
+func (c *DisbursementController) handleCallback(ctx *fiber.Ctx, providerName string) error {
 	contentType, _, err := mime.ParseMediaType(ctx.Get(fiber.HeaderContentType))
 	if err != nil || !strings.EqualFold(contentType, "application/json") {
 		return exception.UnsupportedMedia("content-type must be application/json")
 	}
 
-	if err := c.disbursementUC.HandleTransferCallback(ctx.UserContext(), ctx.Params("provider"), ctx.Body()); err != nil {
+	if err := c.disbursementUC.HandleTransferCallback(ctx.UserContext(), providerName, ctx.Body()); err != nil {
 		return err
 	}
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{

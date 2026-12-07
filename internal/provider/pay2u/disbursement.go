@@ -251,7 +251,7 @@ func (c *Client) postBankRequest(ctx context.Context, requestType string, attemp
 }
 
 func (c *Client) disbursementListenerURL() string {
-	return strings.TrimRight(c.config.CallbackBaseURL, "/") + "/api/v1/disbursements/callback/pay2u"
+	return strings.TrimRight(c.config.CallbackBaseURL, "/") + "/api/v1/providers/pay2u/disbursements/callback"
 }
 
 func (p *Provider) AccountInquiry(ctx context.Context, req *provider.BankTransferRequest) (*provider.BankInquiryResult, error) {

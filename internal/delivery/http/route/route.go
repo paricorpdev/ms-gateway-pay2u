@@ -14,9 +14,7 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/helmet"
 	"github.com/gofiber/fiber/v2/middleware/limiter"
-	"github.com/gofiber/fiber/v2/middleware/monitor"
 	"github.com/gofiber/fiber/v2/middleware/recover"
-	"github.com/gofiber/swagger"
 	"github.com/sirupsen/logrus"
 )
 
@@ -35,12 +33,14 @@ type RouteConfig struct {
 	HealthController       *controller.HealthController
 }
 
+const apiV1Prefix = "/api/v1"
+
 func (c *RouteConfig) Setup() {
 	c.setupMiddleware()
-	c.setupHealthRoutes()
-	c.setupSwaggerRoutes()
-	c.setupPublicRoutes()
-	c.setupProtectedRoutes()
+	c.setupSystemRoutes()
+	c.setupProviderRoutes()
+	c.setupMerchantRoutes()
+	c.setupDashboardRoutes()
 	c.setupFallback()
 }
 
@@ -87,76 +87,6 @@ func (c *RouteConfig) setupMiddleware() {
 	}
 
 	c.App.Use(middleware.NewTimeout(c.Config.Web.RequestTimeout))
-}
-
-func (c *RouteConfig) setupHealthRoutes() {
-	health := c.App.Group("/health")
-	health.Get("/live", c.HealthController.Live)
-	health.Get("/ready", c.HealthController.Ready)
-
-	c.App.Get("/", c.HealthController.Live)
-
-	if c.Config.Web.Metrics.Enabled {
-		c.App.Get(c.Config.Web.Metrics.Path, monitor.New(monitor.Config{Title: c.Config.App.Name}))
-	}
-}
-
-func (c *RouteConfig) setupSwaggerRoutes() {
-	v1 := c.App.Group("/api/v1")
-	v1.Get("/docs/*", swagger.HandlerDefault)
-}
-
-func (c *RouteConfig) setupPublicRoutes() {
-	if c.PaymentController != nil {
-		v1 := c.App.Group("/api/v1")
-		v1.Post("/payments/callback/:provider", c.PaymentController.HandleCallback)
-	}
-	if c.DisbursementController != nil {
-		v1 := c.App.Group("/api/v1")
-		v1.Post("/disbursements/callback/:provider", c.DisbursementController.HandleCallback)
-	}
-}
-
-func (c *RouteConfig) setupProtectedRoutes() {
-	if c.PaymentController != nil {
-		var paymentAuthHandlers []fiber.Handler
-		if c.APIKeyMiddleware != nil {
-			paymentAuthHandlers = append(paymentAuthHandlers, c.APIKeyMiddleware)
-		}
-
-		payments := c.App.Group("/api/v1/payments", paymentAuthHandlers...)
-		payments.Get("/methods", c.PaymentController.ListPaymentMethods)
-		payments.Post("/quote", c.PaymentController.QuotePayment)
-		payments.Post("/", c.PaymentController.CreatePayment)
-		payments.Get("/:merchant_reff", c.PaymentController.GetPayment)
-		payments.Post("/:merchant_reff/refresh", c.PaymentController.RefreshPayment)
-	}
-
-	if c.DisbursementController != nil {
-		var disbursementAuthHandlers []fiber.Handler
-		if c.APIKeyMiddleware != nil {
-			disbursementAuthHandlers = append(disbursementAuthHandlers, c.APIKeyMiddleware)
-		}
-
-		disbursements := c.App.Group("/api/v1/disbursements", disbursementAuthHandlers...)
-		disbursements.Post("/account-inquiry", c.DisbursementController.InquiryRecipientAccount)
-		disbursements.Post("/transfer", c.DisbursementController.SubmitTransfer)
-		disbursements.Get("/:merchant_reff", c.DisbursementController.GetDisbursement)
-
-		adminDisbursements := c.App.Group("/api/v1/admin/disbursements", c.DashboardUserKeyMiddleware)
-		adminDisbursements.Get("/", c.DisbursementController.ListAdmin)
-		adminDisbursements.Get("/:id", c.DisbursementController.GetAdmin)
-	}
-
-	if c.MerchantController != nil {
-		admin := c.App.Group("/api/v1/admin/merchants", c.DashboardUserKeyMiddleware)
-		admin.Post("/", middleware.RequireDashboardAdmin(), c.MerchantController.CreateMerchant)
-		admin.Get("/", c.MerchantController.ListMerchants)
-		admin.Get("/:uuid", c.MerchantController.GetMerchant)
-		admin.Put("/:uuid", middleware.RequireDashboardAdmin(), c.MerchantController.UpdateMerchant)
-		admin.Post("/:uuid/rotate-key", middleware.RequireDashboardAdmin(), c.MerchantController.RotateAPIKey)
-		admin.Post("/:uuid/rotate-webhook-secret", middleware.RequireDashboardAdmin(), c.MerchantController.RotateWebhookSecret)
-	}
 }
 
 func (c *RouteConfig) setupFallback() {
